@@ -1,0 +1,5 @@
+# PAM configuration for roke. roke asks PAM to check your login password
+# before it remembers a database password in the kernel keyring
+# (specs.md §2.3.1). Without this file PAM falls back to /etc/pam.d/other.
+@include common-auth
+@include common-account

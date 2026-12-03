@@ -19,12 +19,16 @@ the same script installed under a second name; it uses fzf instead of rofi.
 | Runtime          | `python3` with `cryptography` (`python3-cryptography`) |
 | Auto-type        | `dotool`; `xdotool` is used when `dotool` is missing |
 | Clipboard        | `xclip`                                            |
+| Remembering      | `libkeyutils.so.1` and `libpam.so.0`, through `ctypes` (§2.3.1) |
 
 ### 1.2 Installation
 
 `make install` copies the script to `$(PREFIX)/bin/roke` and links
 `$(PREFIX)/bin/fuzke` to it (`PREFIX` defaults to `/usr/local`; `DESTDIR` is
-honoured). `make uninstall` removes both and `make test` runs the unit tests.
+honoured). It also installs `pam/roke` as `/etc/pam.d/roke` (§2.3.1), unless
+that file already exists, so local changes survive, or `/etc/pam.d` is not
+writable, as in `make install PREFIX=~/.local`. `make uninstall` removes what
+it can of these, and `make test` runs the unit tests.
 
 ## 2. User flow
 
@@ -86,6 +90,53 @@ prompt. The database is then decrypted into memory with
   **Try again**, which re-prompts for the password, and **Abort**, which
   exits. Escape also exits.
 - **Escape at the password prompt:** returns to the database list.
+
+#### 2.3.1 Remembering the password
+
+After the master password works, roke offers to remember it: a second masked
+prompt asks for the user's **login password**, with Escape to skip. Once
+remembered, opening the same database asks only for the login password until
+the remembered copy expires, two hours after the master password was typed.
+Using it does not extend that time.
+
+**Remembering:**
+
+1. PAM checks that the login password is the user's (service `roke`,
+   `pam_authenticate` and then `pam_acct_mgmt`, with empty passwords refused).
+   Without `/etc/pam.d/roke`, PAM uses its `other` service. After three
+   passwords that are not the login password, roke skips remembering.
+2. The master password is encrypted with AES-256-GCM. The key is
+   `scrypt(login password, random salt, N=2^17, r=8, p=1)`. The associated
+   data binds the copy to the database and to its expiry time.
+3. The result is stored in the kernel's per-user keyring (`@u`) as a `user`
+   key named `roke:` plus the first 32 hex digits of the SHA-256 of the
+   database's absolute path. The key's kernel timeout is set to the same
+   lifetime, so the kernel deletes it even if roke never runs again.
+
+**Reopening:** when a remembered copy exists, the login password prompt
+replaces the master password prompt. Its message shows how much time the copy
+has left. The login password decrypts the copy, and the master password it
+yields opens the database. PAM is not asked again: a wrong password simply
+fails to decrypt.
+
+The remembered copy is deleted, and roke asks for the master password as in
+§2.3, when:
+
+- the user presses Escape at the login password prompt;
+- three login passwords in a row fail to decrypt it;
+- the master password it holds no longer opens the database.
+
+**Options and settings:**
+
+- `roke --skip-saved` neither uses nor offers to remember a password for this
+  run. A remembered copy is left as it is.
+- `roke --forget` deletes every remembered password; `roke --forget DATABASE`
+  deletes only that database's.
+- `roke --remember-minutes N` saves the lifetime as `remember-minutes=N` in
+  `config` (§3.2), where `0` turns remembering off. The default is 120.
+
+Remembering is off when `libkeyutils` is missing. If the kernel refuses the
+key, the error is shown and the database stays open.
 
 ### 2.4 Entry list
 
@@ -191,6 +242,13 @@ database and survive master password changes (§3.2).
   only over stdin and stdout pipes. They never appear on a command line, where
   other processes could read them, and are never written to disk.
 - **Notes:** no temporary file is created to display them.
+- **Remembered passwords** (§2.3.1) are kept only in the kernel keyring, in
+  kernel memory that is never swapped, and are encrypted with a key made from
+  the login password. They are gone after their timeout and at reboot. If the
+  machine hibernates, the hibernation image does contain them. The keyring is
+  read and written through `libkeyutils`, and PAM gets the login password
+  through its conversation function, so neither password appears on a
+  command line.
 - Every file roke creates is private to the user (umask `077`: files `0600`,
   directories `0700`), and is written atomically.
 
@@ -204,7 +262,7 @@ All state lives in `~/.config/roke/` (`$XDG_CONFIG_HOME/roke/`):
 | `recent-directories`   | directories, newest first, at most 30        | plain text |
 | `excluded-groups`      | one hash per excluded group                  | salted hash |
 | `salt`                 | 32 random bytes, hex                         | plain text |
-| `config`               | `key=value` settings, e.g. `default=cli`     | plain text |
+| `config`               | `key=value` settings: `default`, `remember-minutes` | plain text |
 | `cache/<id>`           | entry last-use times for one database        | encrypted  |
 
 **Excluded groups:** each line is

@@ -1,5 +1,6 @@
 """Tests for roke's non-interactive parts. Run: python3 -m unittest discover tests"""
 
+import hashlib
 import importlib.util
 import os
 import shutil
@@ -269,7 +270,7 @@ class DatabaseArgumentTest(TempHome):
         self.addCleanup(os.chdir, ROKE.parent)
         code, unlock, _ = self.run_main(["demo.kdbx"])
         self.assertEqual(code, 0)
-        unlock.assert_called_once_with(db)
+        unlock.assert_called_once_with(db, use_saved=True)
         self.assertEqual(roke.read_recent("recent-databases"), [str(db), "/other.kdbx"])
 
     def test_missing_database(self):
@@ -306,6 +307,167 @@ class StateTest(TempHome):
         databases, subdirs = roke.list_directory(self.tmp)
         self.assertEqual([p.name for p in databases], ["A.KDBX", "b.kdbx"])
         self.assertEqual([p.name for p in subdirs], ["sub"])
+
+
+class RememberedTest(TempHome):
+    """Remembered database passwords (specs.md §2.3.1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.tmp / "test.kdbx"
+        self.keys = {}
+        fake = {
+            "add": lambda desc, data, timeout: self.keys.__setitem__(desc, data),
+            "read": lambda desc: self.keys.get(desc),
+            "delete": lambda desc: self.keys.pop(desc, None),
+            "lib": lambda: object(),
+        }
+        for name, func in fake.items():
+            patcher = mock.patch.object(roke.Keyring, name, side_effect=func)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # A fast key derivation, except in test_seal.
+        self.derive = mock.patch.object(
+            roke.Remembered, "derive", side_effect=lambda pw, salt: hashlib.sha256(pw.encode() + salt).digest()
+        )
+        self.derive.start()
+        self.addCleanup(self.derive.stop)
+        self.root = roke.parse_export(EXPORT)
+
+    def unlock(self, passwords, opens=("db-pw",), login_ok=True, use_saved=True):
+        """Run unlock() with these prompt answers; the database opens with
+        any password in opens. Returns (result, prompts' messages)."""
+        answers = iter(passwords)
+        with mock.patch.object(roke.ui, "password", side_effect=lambda *a, **k: next(answers)) as prompt, \
+                mock.patch.object(roke, "open_database",
+                                  side_effect=lambda db, pw: (self.root, None) if pw in opens else (None, "bad")), \
+                mock.patch.object(roke, "check_login_password", return_value=login_ok), \
+                mock.patch.object(roke.ui, "notice"):
+            result = roke.unlock(self.db, use_saved=use_saved)
+        self.assertEqual(next(answers, "unused"), "unused")
+        return result, [(c.args[0], c.kwargs["mesg"]) for c in prompt.call_args_list]
+
+    def test_seal(self):
+        self.derive.stop()
+        blob = roke.Remembered.seal(self.db, "db-pw", "login", 120)
+        self.assertNotIn(b"db-pw", blob)
+        saved = roke.Remembered(self.db, roke.json.loads(blob))
+        self.assertEqual(saved.unseal("login"), "db-pw")
+        self.assertAlmostEqual(saved.seconds_left(), 7200, delta=5)
+        with self.assertRaises(roke.InvalidTag):
+            saved.unseal("wrong")
+        with self.assertRaises(roke.InvalidTag):
+            roke.Remembered(self.tmp / "other.kdbx", roke.json.loads(blob)).unseal("login")
+        self.derive.start()
+
+    def test_remember_then_reopen(self):
+        result, prompts = self.unlock(["db-pw", "login"])
+        self.assertEqual(result, (self.root, "db-pw"))
+        self.assertEqual([t for t, _ in prompts], ["Password", "Login password"])
+        self.assertIn("Remember test.kdbx for 2 h?", prompts[1][1])
+        self.assertEqual(len(self.keys), 1)
+
+        result, prompts = self.unlock(["login"])
+        self.assertEqual(result, (self.root, "db-pw"))
+        self.assertEqual([t for t, _ in prompts], ["Login password"])
+        self.assertIn("remembered for 2 h more", prompts[0][1])
+
+    def test_escape_skips_remembering(self):
+        self.unlock(["db-pw", None])
+        self.assertEqual(self.keys, {})
+
+    def test_not_the_login_password(self):
+        result, prompts = self.unlock(["db-pw", "a", "b", "c"], login_ok=False)
+        self.assertEqual(result, (self.root, "db-pw"))
+        self.assertIn("That is not your login password.", prompts[-1][1])
+        self.assertEqual(self.keys, {})
+
+    def test_three_wrong_tries_forget(self):
+        self.unlock(["db-pw", "login"])
+        result, prompts = self.unlock(["x", "y", "z", "db-pw", None])
+        self.assertEqual(result, (self.root, "db-pw"))
+        self.assertIn("Wrong password, 1 try left.", prompts[2][1])
+        self.assertEqual(prompts[3][0], "Password")
+        self.assertEqual(self.keys, {})
+
+    def test_escape_falls_back_and_forgets(self):
+        self.unlock(["db-pw", "login"])
+        result, prompts = self.unlock([None, "db-pw", None])
+        self.assertEqual(result, (self.root, "db-pw"))
+        self.assertEqual([t for t, _ in prompts], ["Login password", "Password", "Login password"])
+        self.assertEqual(self.keys, {})
+
+    def test_changed_database_password_forgets(self):
+        self.unlock(["db-pw", "login"])
+        result, prompts = self.unlock(["login", "new-pw", None], opens=("new-pw",))
+        self.assertEqual(result, (self.root, "new-pw"))
+        self.assertEqual(self.keys, {})
+
+    def test_skip_saved(self):
+        self.unlock(["db-pw", "login"])
+        result, prompts = self.unlock(["db-pw"], use_saved=False)
+        self.assertEqual([t for t, _ in prompts], ["Password"])
+        self.assertEqual(len(self.keys), 1)
+
+    def test_turned_off(self):
+        self.unlock(["db-pw", "login"])
+        with mock.patch("builtins.print"):
+            roke.main(["--remember-minutes", "0"])
+        result, prompts = self.unlock(["db-pw"])
+        self.assertEqual([t for t, _ in prompts], ["Password"])
+
+    def test_forget(self):
+        self.unlock(["db-pw", "login"])
+        with mock.patch("builtins.print"):
+            roke.main(["--forget", str(self.db)])
+        self.assertEqual(self.keys, {})
+
+    def test_remember_minutes_setting(self):
+        with mock.patch("builtins.print"):
+            roke.main(["--remember-minutes", "45"])
+        self.assertEqual(roke.read_config()["remember-minutes"], "45")
+        _, prompts = self.unlock(["db-pw", "login"])
+        self.assertIn("for 45 min?", prompts[1][1])
+
+    def test_password_not_on_the_command_line(self):
+        result = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"")
+        with mock.patch.object(roke.subprocess, "run", return_value=result) as run:
+            roke.open_database(self.db, "s3cret")
+        self.assertNotIn("s3cret", " ".join(run.call_args.args[0]))
+        self.assertIn("s3cret", run.call_args.kwargs["input"].decode())
+
+
+class KeyringTest(unittest.TestCase):
+    """Against the real kernel keyring, under a prefix of its own."""
+
+    def setUp(self):
+        if roke.Keyring.lib() is None:
+            self.skipTest("libkeyutils is not installed")
+        self.prefix = f"roke-test-{os.getpid()}:"
+        self.addCleanup(roke.Keyring.delete_prefix, self.prefix)
+
+    def test_store_read_delete(self):
+        try:
+            roke.Keyring.add(self.prefix + "a", b"one", 60)
+        except OSError:
+            self.skipTest("the kernel keyring is not available here")
+        roke.Keyring.add(self.prefix + "b", b"two", 60)
+        self.assertEqual(roke.Keyring.read(self.prefix + "a"), b"one")
+        roke.Keyring.delete(self.prefix + "a")
+        self.assertIsNone(roke.Keyring.read(self.prefix + "a"))
+        self.assertEqual(roke.Keyring.delete_prefix(self.prefix), 1)
+        self.assertIsNone(roke.Keyring.read(self.prefix + "b"))
+
+    def test_expiry(self):
+        try:
+            roke.Keyring.add(self.prefix + "c", b"three", 1)
+        except OSError:
+            self.skipTest("the kernel keyring is not available here")
+        roke.time.sleep(1.5)
+        self.assertIsNone(roke.Keyring.read(self.prefix + "c"))
+
+    def test_wrong_pam_password(self):
+        self.assertFalse(roke.check_login_password("certainly not the login password"))
 
 
 if __name__ == "__main__":

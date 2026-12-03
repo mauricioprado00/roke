@@ -33,6 +33,13 @@ autotype asks how many seconds to wait, with a countdown. `roke --default cli`
 makes plain `roke` use it whenever started from a terminal; key bindings keep
 using rofi. `roke --default rofi` undoes that.
 
+After the database password works, roke offers to remember it for two hours
+behind your login password: until then, opening that database asks for your
+login password instead. The copy is encrypted and lives only in the kernel
+keyring. `roke --skip-saved` ignores it for one run, `roke --forget [DATABASE]`
+deletes it, and `roke --remember-minutes N` changes the two hours (0 turns it
+off).
+
 After unlocking, recently used entries come first, then **Navigate groups**,
 which browses the group tree and can exclude a group from the entry list,
 then the remaining entries.

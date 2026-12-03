@@ -7,12 +7,14 @@ Escape always goes back one menu; at the database list it exits.
 
 import argparse
 import base64
+import ctypes
 import getpass
 import hashlib
 import hmac
 import html
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -34,6 +36,10 @@ RECENT_LIMIT = 30
 EXCLUDED_GROUPS = "excluded-groups"
 SALT = "salt"
 CONFIG = "config"
+
+REMEMBER_MINUTES = 120  # default lifetime of a remembered database password
+REMEMBER_TRIES = 3
+PAM_SERVICE = "roke"
 
 CHOOSE = "Choose…"
 NAVIGATE = "Navigate groups"
@@ -459,9 +465,17 @@ def open_database(database: Path, password: str):
     return parse_export(proc.stdout), None
 
 
-def unlock(database: Path):
-    """Prompt for the master password until it works. Returns (root group,
-    password), None to go back, or raises Quit if the user aborts."""
+def unlock(database: Path, use_saved: bool = True):
+    """Open the database: with the remembered password and the login
+    password if there is one (§2.3.1), otherwise by prompting for the master
+    password until it works. Returns (root group, password), None to go back,
+    or raises Quit if the user aborts."""
+    saved = Remembered.find(database) if use_saved else None
+    if saved is not None:
+        unlocked = unlock_remembered(database, saved)
+        if unlocked is not None:
+            push_recent(RECENT_DATABASES, str(database))
+            return unlocked
     while True:
         password = ui.password("Password", mesg=tilde(database))
         if password is None:
@@ -469,6 +483,8 @@ def unlock(database: Path):
         root, error = open_database(database, password)
         if root is not None:
             push_recent(RECENT_DATABASES, str(database))
+            if use_saved:
+                offer_to_remember(database, password)
             return root, password
         if ui.choose("Unlock failed", [[("Try again", "title")], [("Abort", "danger")]], mesg=error) != 0:
             raise Quit
@@ -529,6 +545,288 @@ class UsageLog:
             "nonce": base64.b64encode(nonce).decode(),
             "data": base64.b64encode(data).decode(),
         }).encode())
+
+
+# --- remembered database passwords (specs.md §2.3.1) -----------------------
+
+
+def remember_minutes() -> int:
+    try:
+        return max(0, int(read_config().get("remember-minutes", REMEMBER_MINUTES)))
+    except ValueError:
+        return REMEMBER_MINUTES
+
+
+def duration(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    hours, minutes = divmod(minutes, 60)
+    return " ".join(([f"{hours} h"] if hours else []) + ([f"{minutes} min"] if minutes else []))
+
+
+class Keyring:
+    """The kernel's per-user keyring (@u), through libkeyutils. Keys live in
+    kernel memory only, and the kernel deletes them when their timeout ends."""
+
+    USER_KEYRING = -4
+    # All rights for the possessor and for the owning user, none for others:
+    # by default only a process that possesses the key may read it, and
+    # whether it does depends on how its session keyring was set up.
+    PERMISSIONS = 0x3F3F0000
+    _lib = None
+
+    @classmethod
+    def lib(cls):
+        """libkeyutils, or None if it is missing (remembering is then off)."""
+        if cls._lib is None:
+            try:
+                lib = ctypes.CDLL("libkeyutils.so.1", use_errno=True)
+            except OSError:
+                cls._lib = False
+                return None
+            lib.add_key.restype = ctypes.c_int32
+            lib.add_key.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32]
+            lib.keyctl_search.restype = ctypes.c_long
+            lib.keyctl_search.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32]
+            lib.keyctl_set_timeout.argtypes = [ctypes.c_int32, ctypes.c_uint]
+            lib.keyctl_setperm.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+            lib.keyctl_read_alloc.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)]
+            lib.keyctl_describe_alloc.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_char_p)]
+            lib.keyctl_invalidate.argtypes = [ctypes.c_int32]
+            cls._lib = lib
+        return cls._lib or None
+
+    @classmethod
+    def add(cls, description: str, data: bytes, timeout: int) -> None:
+        lib = cls.lib()
+        key = lib.add_key(b"user", description.encode(), data, len(data), cls.USER_KEYRING)
+        if key < 0 or lib.keyctl_setperm(key, cls.PERMISSIONS) < 0 or lib.keyctl_set_timeout(key, timeout) < 0:
+            if key >= 0:
+                lib.keyctl_invalidate(key)
+            raise OSError(ctypes.get_errno(), "could not store the key")
+
+    @classmethod
+    def _read(cls, key: int):
+        buf = ctypes.c_void_p()
+        size = cls.lib().keyctl_read_alloc(key, ctypes.byref(buf))
+        if size < 0:
+            return None
+        try:
+            return ctypes.string_at(buf, size)
+        finally:
+            ctypes.CDLL(None).free(buf)
+
+    @classmethod
+    def read(cls, description: str):
+        """The key's data, or None if there is none (or it expired)."""
+        lib = cls.lib()
+        key = lib.keyctl_search(cls.USER_KEYRING, b"user", description.encode(), 0) if lib else -1
+        return None if key < 0 else cls._read(key)
+
+    @classmethod
+    def delete(cls, description: str) -> None:
+        lib = cls.lib()
+        key = lib.keyctl_search(cls.USER_KEYRING, b"user", description.encode(), 0) if lib else -1
+        if key >= 0:
+            lib.keyctl_invalidate(key)
+
+    @classmethod
+    def delete_prefix(cls, prefix: str) -> int:
+        """Delete every user key in @u whose description starts with prefix."""
+        lib = cls.lib()
+        ids = cls._read(cls.USER_KEYRING) if lib else None
+        count = 0
+        for i in range(len(ids or b"") // 4):
+            key = int.from_bytes(ids[4 * i:4 * i + 4], sys.byteorder, signed=True)
+            desc = ctypes.c_char_p()
+            if lib.keyctl_describe_alloc(key, ctypes.byref(desc)) < 0:
+                continue
+            # "type;uid;gid;perm;description"
+            kind, *_, name = desc.value.decode(errors="replace").split(";", 4)
+            ctypes.CDLL(None).free(ctypes.cast(desc, ctypes.c_void_p))
+            if kind == "user" and name.startswith(prefix) and lib.keyctl_invalidate(key) == 0:
+                count += 1
+        return count
+
+
+def check_login_password(password: str) -> bool:
+    """Whether password is the user's login password, asked of PAM (service
+    roke, or PAM's fallback service other when /etc/pam.d/roke is missing)."""
+
+    class Message(ctypes.Structure):
+        _fields_ = [("style", ctypes.c_int), ("text", ctypes.c_char_p)]
+
+    class Response(ctypes.Structure):
+        _fields_ = [("resp", ctypes.c_void_p), ("code", ctypes.c_int)]
+
+    Conversation = ctypes.CFUNCTYPE(
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(Message)),
+        ctypes.POINTER(ctypes.POINTER(Response)), ctypes.c_void_p,
+    )
+
+    class Conv(ctypes.Structure):
+        _fields_ = [("conv", Conversation), ("data", ctypes.c_void_p)]
+
+    try:
+        pam = ctypes.CDLL("libpam.so.0")
+    except OSError:
+        return False
+    libc = ctypes.CDLL(None)
+    libc.calloc.restype = ctypes.c_void_p
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.strdup.restype = ctypes.c_void_p
+    libc.strdup.argtypes = [ctypes.c_char_p]
+    pam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(Conv), ctypes.POINTER(ctypes.c_void_p)]
+    pam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    pam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    pam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    secret = password.encode()
+
+    @Conversation
+    def answer(count, messages, responses, _data):
+        # PAM frees the replies, so they are allocated with malloc.
+        replies = ctypes.cast(libc.calloc(count, ctypes.sizeof(Response)), ctypes.POINTER(Response))
+        for i in range(count):
+            if messages[i].contents.style in (1, 2):  # PAM_PROMPT_ECHO_OFF, _ON
+                replies[i].resp = libc.strdup(secret)
+        responses[0] = replies
+        return 0
+
+    handle = ctypes.c_void_p()
+    conv = Conv(answer, None)
+    user = pwd.getpwuid(os.getuid()).pw_name.encode()
+    if pam.pam_start(PAM_SERVICE.encode(), user, ctypes.byref(conv), ctypes.byref(handle)) != 0:
+        return False
+    PAM_DISALLOW_NULL_AUTHTOK = 1
+    result = pam.pam_authenticate(handle, PAM_DISALLOW_NULL_AUTHTOK)
+    if result == 0:
+        result = pam.pam_acct_mgmt(handle, PAM_DISALLOW_NULL_AUTHTOK)
+    pam.pam_end(handle, result)
+    return result == 0
+
+
+class Remembered:
+    """A database password kept in the kernel keyring, encrypted with a key
+    derived from the user's login password (specs.md §2.3.1)."""
+
+    PREFIX = "roke:"
+    AAD = b"roke-remembered-v1"
+
+    def __init__(self, database: Path, blob: dict):
+        self.database = database
+        self.blob = blob
+
+    @staticmethod
+    def description(database: Path) -> str:
+        return Remembered.PREFIX + hashlib.sha256(str(database.absolute()).encode()).hexdigest()[:32]
+
+    @staticmethod
+    def derive(login_password: str, salt: bytes) -> bytes:
+        return hashlib.scrypt(
+            login_password.encode(), salt=salt, n=2**17, r=8, p=1, maxmem=256 * 2**20, dklen=32
+        )
+
+    @classmethod
+    def aad(cls, database: Path, expires: int) -> bytes:
+        return cls.AAD + f"\0{cls.description(database)}\0{expires}".encode()
+
+    @classmethod
+    def seal(cls, database: Path, password: str, login_password: str, minutes: int) -> bytes:
+        salt, nonce = os.urandom(16), os.urandom(12)
+        expires = int(time.time()) + minutes * 60
+        data = AESGCM(cls.derive(login_password, salt)).encrypt(
+            nonce, password.encode(), cls.aad(database, expires)
+        )
+        return json.dumps({
+            "salt": base64.b64encode(salt).decode(),
+            "nonce": base64.b64encode(nonce).decode(),
+            "expires": expires,
+            "data": base64.b64encode(data).decode(),
+        }).encode()
+
+    @classmethod
+    def store(cls, database: Path, password: str, login_password: str, minutes: int) -> None:
+        Keyring.add(cls.description(database), cls.seal(database, password, login_password, minutes), minutes * 60)
+
+    @classmethod
+    def find(cls, database: Path):
+        if not remember_minutes():
+            return None
+        raw = Keyring.read(cls.description(database))
+        try:
+            return None if raw is None else cls(database, json.loads(raw))
+        except ValueError:
+            return None
+
+    def seconds_left(self) -> float:
+        return self.blob["expires"] - time.time()
+
+    def unseal(self, login_password: str) -> str:
+        """The database password; raises InvalidTag for a wrong password."""
+        blob = self.blob
+        key = self.derive(login_password, base64.b64decode(blob["salt"]))
+        return AESGCM(key).decrypt(
+            base64.b64decode(blob["nonce"]), base64.b64decode(blob["data"]),
+            self.aad(self.database, blob["expires"]),
+        ).decode()
+
+    def forget(self) -> None:
+        Keyring.delete(self.description(self.database))
+
+
+def unlock_remembered(database: Path, saved: Remembered):
+    """Open the database with the remembered password, asking for the login
+    password. Escape, REMEMBER_TRIES wrong passwords or a password that no
+    longer opens the database delete the remembered copy. Returns (root
+    group, password), or None to ask for the database password instead."""
+    note = ""
+    for tries_left in range(REMEMBER_TRIES, 0, -1):
+        left = saved.seconds_left()
+        if left <= 0:
+            break
+        login = ui.password(
+            "Login password",
+            mesg=f"{tilde(database)}: remembered for {duration(left)} more. "
+            f"Esc to type the database password.{note}",
+        )
+        if login is None:
+            break
+        try:
+            password = saved.unseal(login)
+        except InvalidTag:
+            note = f" Wrong password, {tries_left - 1} " + ("try" if tries_left == 2 else "tries") + " left."
+            continue
+        root, _ = open_database(database, password)
+        if root is not None:
+            return root, password
+        break  # the database password changed
+    saved.forget()
+    return None
+
+
+def offer_to_remember(database: Path, password: str) -> None:
+    """After the database password worked, offer to remember it behind the
+    login password. Escape, or REMEMBER_TRIES wrong passwords, skip it."""
+    minutes = remember_minutes()
+    if not minutes or Keyring.lib() is None:
+        return
+    note = ""
+    for _ in range(REMEMBER_TRIES):
+        login = ui.password(
+            "Login password",
+            mesg=f"Remember {database.name} for {duration(minutes * 60)}? "
+            f"Type your login password, or Esc to skip.{note}",
+        )
+        if not login:
+            return
+        if check_login_password(login):
+            try:
+                Remembered.store(database, password, login, minutes)
+            except OSError:
+                ui.error("Could not store the password in the kernel keyring.")
+                return
+            ui.notice(f"Remembered for {duration(minutes * 60)}.")
+            return
+        note = " That is not your login password."
 
 
 # --- excluded groups (specs.md §2.6, §3.2) ----------------------------------
@@ -714,6 +1012,18 @@ def parse_args(argv):
         help="save which version roke uses when started from a terminal, then exit",
     )
     parser.add_argument(
+        "--skip-saved", action="store_true",
+        help="ask for the database password even if it is remembered, and don't offer to remember it",
+    )
+    mode.add_argument(
+        "--forget", action="store_true",
+        help="delete the remembered password of the given database, or of every database, then exit",
+    )
+    mode.add_argument(
+        "--remember-minutes", type=int, metavar="N",
+        help=f"save how long a database password is remembered (default {REMEMBER_MINUTES}; 0 turns it off), then exit",
+    )
+    parser.add_argument(
         "database", nargs="?",
         help="a .kdbx file to open straight away; it is added to the recent databases",
     )
@@ -743,6 +1053,23 @@ def main(argv=None) -> int:
         else:
             print("roke now always uses rofi.")
         return 0
+    if args.forget:
+        if args.database:
+            database = Path(os.path.abspath(args.database))
+            Keyring.delete(Remembered.description(database))
+            print(f"Forgot the password of {tilde(database)}, if it was remembered.")
+            return 0
+        count = Keyring.delete_prefix(Remembered.PREFIX)
+        print(f"Forgot {count} remembered database password" + "s" * (count != 1) + ".")
+        return 0
+    if args.remember_minutes is not None:
+        minutes = max(0, args.remember_minutes)
+        write_config({**read_config(), "remember-minutes": str(minutes)})
+        if minutes:
+            print(f"roke now remembers database passwords for {duration(minutes * 60)}.")
+        else:
+            print("roke no longer remembers database passwords.")
+        return 0
     ui = pick_ui(args, Path(sys.argv[0]).name)
     try:
         require(ui.command)
@@ -756,7 +1083,7 @@ def main(argv=None) -> int:
             push_recent(RECENT_DATABASES, str(requested))
         while (database := requested or choose_database()) is not None:
             requested = None  # going back from here leads to the database list
-            unlocked = unlock(database)
+            unlocked = unlock(database, use_saved=not args.skip_saved)
             if unlocked is None:
                 continue
             root, password = unlocked
