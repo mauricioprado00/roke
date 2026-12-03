@@ -127,7 +127,8 @@ Selecting an entry opens an action menu headed by the entry's full path
 3. **View notes**
 
 Each action records the entry's last use (§3.2). After Autotype or Copy
-password roke exits; after View notes it returns to the action menu.
+password roke exits; after View notes it returns to the action menu, unless
+a line of the notes was typed or copied (§2.5.3), in which case roke exits.
 
 #### 2.5.1 Autotype
 
@@ -149,6 +150,11 @@ The password is copied to the clipboard (the X `CLIPBOARD` selection) with
 The notes are shown as a rofi list, one row per line, or `(no notes)` when
 empty. They are passed to rofi over stdin, so they are never written to disk
 (§3.1).
+
+Selecting a non-blank line opens a menu headed by that line, offering
+**Autotype** and **Copy line**. They work like Autotype (§2.5.1) and Copy
+password (§2.5.2), but on the line's text. Escape returns to the notes;
+selecting a blank line or `(no notes)` does nothing.
 
 ### 2.6 Group navigation and exclusion
 
@@ -253,7 +259,7 @@ The flow, menus, ordering and storage are the same as §2 and §3, except:
   match.
 - **Master password** is read from the terminal without echo. Ctrl-C or
   Ctrl-D at the prompt goes back to the database list.
-- **Messages:** after copying or typing a password, a confirmation is printed.
+- **Messages:** after copying or typing a password or a line of the notes, a confirmation is printed.
   Errors are printed in red instead of shown in rofi.
 - **Untrusted text:** control characters are removed from entry text before
   it is displayed, so an entry cannot inject terminal escape sequences.

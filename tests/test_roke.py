@@ -186,6 +186,26 @@ class MenuTest(TempHome):
         self.assertTrue(self.exclusions.hides(("Work", "Mail")))
 
 
+    def test_copy_a_line_of_the_notes(self):
+        gmail = self.root.groups[0].groups[0].entries[0]
+        # View notes -> line two -> Escape -> line two -> Copy line
+        answers = iter([2, 1, None, 1, 1])
+        with mock.patch.object(roke.ui, "choose", side_effect=lambda *a, **k: next(answers)) as choose, \
+                mock.patch.object(roke, "copy_to_clipboard") as copy:
+            self.assertTrue(roke.run_actions(gmail, self.usage))
+        copy.assert_called_once_with("line two")
+        self.assertEqual([c.args[0] for c in choose.call_args_list], ["Action", "Notes", "Line", "Notes", "Line"])
+        self.assertEqual(choose.call_args.kwargs["mesg"], "line two")
+        self.assertTrue(self.usage.last_used(gmail))
+
+    def test_notes_without_a_line_used(self):
+        gmail = self.root.groups[0].groups[0].entries[0]
+        # View notes -> Escape -> Escape
+        answers = iter([2, None, None])
+        with mock.patch.object(roke.ui, "choose", side_effect=lambda *a, **k: next(answers)):
+            self.assertFalse(roke.run_actions(gmail, self.usage))
+
+
 class TerminalUITest(unittest.TestCase):
     def test_clean_strips_control_characters(self):
         self.assertEqual(roke.TerminalUI.clean("a\tb\nc\x1b[31md\x00"), "a b c[31md")

@@ -1,7 +1,8 @@
 # roke
 
 A rofi front-end for KeePass databases: pick a database, unlock it, fuzzy-find
-an entry, then auto-type or copy its password, or read its notes.
+an entry, then auto-type or copy its password, or read its notes and
+auto-type or copy one of their lines.
 The full behaviour is in [specs.md](specs.md).
 
 ## Requirements

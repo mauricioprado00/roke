@@ -38,6 +38,7 @@ CONFIG = "config"
 CHOOSE = "Choose…"
 NAVIGATE = "Navigate groups"
 ACTIONS = ("Autotype", "Copy password", "View notes")
+LINE_ACTIONS = ("Autotype", "Copy line")
 AUTOTYPE_DELAYS = (1, 2, 3, 5, 10, 15, 30)  # seconds, offered by fuzke
 
 # XDG user directories offered as starting places, with their usual names.
@@ -638,7 +639,7 @@ def autotype(text: str, delay: float) -> bool:
         return False
     proc.communicate(script)
     if proc.returncode != 0:
-        raise Failure(f"{cmd[0]} failed to type the password.")
+        raise Failure(f"{cmd[0]} failed to type the text.")
     return True
 
 
@@ -650,29 +651,52 @@ def copy_to_clipboard(text: str) -> None:
     )
 
 
-def view_notes(entry: Entry) -> None:
-    """Show the notes through the menu's stdin, so no file is ever created."""
-    ui.choose("Notes", entry.notes.splitlines() or [[("(no notes)", "dim")]], mesg=entry.path)
+def deliver(text: str, how: int, what: str) -> bool:
+    """Autotype (how 0) or copy (how 1) text. Returns False if autotype
+    was cancelled."""
+    if how == 0:
+        delay = ui.autotype_delay()
+        if delay is None or not autotype(text, delay):
+            return False
+        ui.notice(f"{what} typed.")
+    else:
+        copy_to_clipboard(text)
+        ui.notice(f"{what} copied to the clipboard.")
+    return True
+
+
+def view_notes(entry: Entry) -> bool:
+    """Show the notes through the menu's stdin, so no file is ever created.
+    Selecting a non-blank line offers to autotype or copy it. Returns True
+    once a line was used."""
+    lines = entry.notes.splitlines()
+    while True:
+        i = ui.choose("Notes", lines or [[("(no notes)", "dim")]], mesg=entry.path)
+        if i is None or not lines:
+            return False
+        if not lines[i].strip():
+            continue
+        while True:
+            how = ui.choose("Line", [[(a, "title")] for a in LINE_ACTIONS], mesg=lines[i])
+            if how is None:
+                break
+            if deliver(lines[i], how, "Line"):
+                return True
 
 
 def run_actions(entry: Entry, usage: UsageLog) -> bool:
-    """The entry's action menu; returns True once the password was used."""
+    """The entry's action menu; returns True once the password or a line
+    of the notes was used."""
     while True:
         i = ui.choose("Action", [[(a, "title")] for a in ACTIONS], mesg=entry.path)
         if i is None:
             return False
-        if i == 0:
-            delay = ui.autotype_delay()
-            if delay is None or not autotype(entry.password, delay):
-                continue
-            ui.notice("Password typed.")
-        elif i == 1:
-            copy_to_clipboard(entry.password)
-            ui.notice("Password copied to the clipboard.")
-        else:
-            view_notes(entry)
+        if i == 2:
+            done = view_notes(entry)
+        elif not (done := deliver(entry.password, i, "Password")):
+            continue
         usage.touch(entry)
-        if i in (0, 1):
+        if done:
             return True
 
 
